@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -29,6 +30,8 @@ private:
 
     constexpr static double eps {std::numeric_limits<double>::epsilon()};
     constexpr static bool return_error_at_maximal_duration {true};
+    /** @brief Maximum permitted total trajectory duration in seconds. */
+    constexpr static double maximal_duration {7.6e3};
 
     Vector<double> new_phase_control, pd; // For phase synchronization
     StandardVectorIntervals<double> possible_t_syncs;
@@ -120,7 +123,216 @@ private:
         return true;
     }
 
-    bool synchronize(std::optional<double> t_min, double& t_sync, std::optional<size_t>& limiting_dof, Vector<Profile>& profiles, bool discrete_duration, double delta_time) {
+    // Compare against the reconstructed cycle time so an aligned duration stays on the same cycle.
+    static double round_up_to_cycle(double duration, double delta_time) {
+        const double cycles = std::round(duration / delta_time);
+        const double cycle_time = cycles * delta_time;
+        // Keep a duration one representable value away from its cycle in either direction.
+        if (cycles > 0.0 && std::nextafter(cycle_time, duration) == duration) {
+            return duration;
+        }
+        if (cycle_time >= duration) {
+            return cycle_time;
+        }
+        return (cycles + 1.0) * delta_time;
+    }
+
+    /**
+     * @brief Compare finite durations using the discrete cycle-boundary policy.
+     * @param first First duration in seconds.
+     * @param second Second duration in seconds.
+     * @param delta_time Positive control period in seconds.
+     * @return True for equal finite durations or two representations of the same positive cycle,
+     * each at most one representable value from the reconstructed cycle time.
+     */
+    static bool same_aligned_cycle(double first, double second, double delta_time) {
+        if (!std::isfinite(first) || !std::isfinite(second)) {
+            return false;
+        }
+        if (first == second) {
+            return true;
+        }
+
+        /* Nearest cycle index shared by both durations. */
+        const double cycles = std::round(first / delta_time);
+        if (cycles <= 0.0 || cycles != std::round(second / delta_time)) {
+            return false;
+        }
+        /* Reconstruct the grid point rather than applying an absolute time tolerance. */
+        const double cycle_time = cycles * delta_time;
+        return (first == cycle_time || std::nextafter(cycle_time, first) == first)
+            && (second == cycle_time || std::nextafter(cycle_time, second) == second);
+    }
+
+    /**
+     * @brief Find a validated Step 1 boundary profile that can be reused on the requested cycle.
+     * @param block Per-axis feasible-time block, including its stored profiles.
+     * @param duration Requested total duration in seconds (including brake and acceleration trajectories).
+     * @param delta_time Positive control period in seconds.
+     * @return Borrowed pointer to a matching stored profile no longer than duration, or nullptr.
+     * The Block must remain alive and unchanged while the pointer is used.
+     */
+    static const Profile* get_aligned_profile(const Block& block, double duration, double delta_time) {
+        if (block.t_min <= duration && same_aligned_cycle(block.t_min, duration, delta_time)) {
+            return &block.p_min;
+        }
+        if (block.a && block.a->right <= duration && same_aligned_cycle(block.a->right, duration, delta_time)) {
+            return &block.a->profile;
+        }
+        if (block.b && block.b->right <= duration && same_aligned_cycle(block.b->right, duration, delta_time)) {
+            return &block.b->profile;
+        }
+        return nullptr;
+    }
+
+    /**
+     * @brief Reuse a Step 1 boundary profile or solve Step 2 for one DoF at a specified total duration.
+     * @tparam throw_error Whether to throw on Step 2 synchronization failure.
+     * @param inp Input states and motion constraints.
+     * @param p Profile of the selected DoF, initialized by Step 1 and updated in place.
+     * @param dof Index of the selected DoF.
+     * @param dof_duration Requested total duration in seconds, including brake and acceleration trajectories.
+     * @param delta_time Control period in seconds, positive when discretize_independent is true.
+     * @param discretize_independent Use the discrete cycle-boundary policy instead of the legacy tolerance.
+     * @return Result::Working on success, otherwise Result::ErrorSynchronizationCalculation if not throwing.
+     * @pre Step 1 has initialized the selected DoF's profile, Block, limits and control interface.
+     */
+    template<bool throw_error>
+    Result calculate_at_duration(const InputParameter<DOFs, CustomVector>& inp, Profile& p, size_t dof,
+                                 double dof_duration, double delta_time, bool discretize_independent) {
+        // Use the same boundary policy as synchronize before invoking Step 2.
+        // Keep the legacy absolute tolerance for other modes.
+        if (discretize_independent) {
+            /* Borrow the validated boundary only long enough to copy the original profile. */
+            if (const auto* extremal = get_aligned_profile(blocks[dof], dof_duration, delta_time)) {
+                p = *extremal;
+                return Result::Working;
+            }
+        } else if (std::abs(dof_duration - blocks[dof].t_min) < 2*eps) {
+            p = blocks[dof].p_min;
+            return Result::Working;
+        } else if (blocks[dof].a && std::abs(dof_duration - blocks[dof].a->right) < 2*eps) {
+            p = blocks[dof].a->profile;
+            return Result::Working;
+        } else if (blocks[dof].b && std::abs(dof_duration - blocks[dof].b->right) < 2*eps) {
+            p = blocks[dof].b->profile;
+            return Result::Working;
+        }
+
+        /* Step 2 solves only the main profile; Block boundaries include the auxiliary trajectories. */
+        const double t_profile = dof_duration - p.brake.duration - p.accel.duration;
+        /* Success flag of the solver selected by the control interface and finite limits. */
+        bool found_time_synchronization {false};
+        switch (inp_per_dof_control_interface[dof]) {
+            case ControlInterface::Position: {
+                if (!std::isinf(inp.max_jerk[dof])) {
+                    /* Jerk-limited position solver. */
+                    PositionThirdOrderStep2 step2 {t_profile, p.p[0], p.v[0], p.a[0], p.pf, p.vf, p.af,
+                        inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof],
+                        inp.max_jerk[dof]};
+                    found_time_synchronization = step2.get_profile(p);
+                } else if (!std::isinf(inp.max_acceleration[dof])) {
+                    /* Acceleration-limited position solver. */
+                    PositionSecondOrderStep2 step2 {t_profile, p.p[0], p.v[0], p.pf, p.vf, inp.max_velocity[dof],
+                        inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]};
+                    found_time_synchronization = step2.get_profile(p);
+                } else {
+                    /* Velocity-limited position solver. */
+                    PositionFirstOrderStep2 step2 {t_profile, p.p[0], p.pf, inp.max_velocity[dof], inp_min_velocity[dof]};
+                    found_time_synchronization = step2.get_profile(p);
+                }
+            } break;
+            case ControlInterface::Velocity: {
+                if (!std::isinf(inp.max_jerk[dof])) {
+                    /* Jerk-limited velocity solver. */
+                    VelocityThirdOrderStep2 step2 {t_profile, p.v[0], p.a[0], p.vf, p.af, inp.max_acceleration[dof],
+                        inp_min_acceleration[dof], inp.max_jerk[dof]};
+                    found_time_synchronization = step2.get_profile(p);
+                } else {
+                    /* Acceleration-limited velocity solver. */
+                    VelocitySecondOrderStep2 step2 {t_profile, p.v[0], p.vf, inp.max_acceleration[dof], inp_min_acceleration[dof]};
+                    found_time_synchronization = step2.get_profile(p);
+                }
+            } break;
+        }
+        if (!found_time_synchronization) {
+            if constexpr (throw_error) {
+                throw RuckigError("error in step 2 in dof: " + std::to_string(dof) + " for t sync: " + std::to_string(dof_duration)
+                    + " input: " + inp.to_string());
+            }
+            return Result::ErrorSynchronizationCalculation;
+        }
+        return Result::Working;
+    }
+
+    /**
+     * @brief Plan enabled None DoFs at their earliest feasible discrete durations before common synchronization.
+     * @tparam throw_error Whether to throw on infeasible duration or Step 2 synchronization failure.
+     * @param inp Input states, motion constraints and enabled DoFs.
+     * @param profiles Per-DoF profiles initialized by Step 1; only enabled None profiles are updated.
+     * @param delta_time Positive control period in seconds.
+     * @param minimum_duration In/out lower bound on the common duration, in seconds. Retains the user minimum
+     * and accumulates the longest successfully planned independent duration.
+     * @return Result::Working on success, otherwise the first duration-selection or profile-solver error.
+     * @pre Step 1 has initialized the Blocks, profiles and per-DoF configuration; independent discretization is enabled.
+     * @note On failure, previously solved DoFs and their accumulated lower bound are retained, as in calculate().
+     */
+    template<bool throw_error>
+    Result calculate_independent_durations(const InputParameter<DOFs, CustomVector>& inp, Vector<Profile>& profiles,
+                                           double delta_time, std::optional<double>& minimum_duration) {
+        /* Sentinel for an axis without a feasible discrete candidate. */
+        const double infinity = std::numeric_limits<double>::infinity();
+        /* Visit independent axes in DoF index order to preserve the existing error propagation order. */
+        for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+            if (!inp.enabled[dof] || inp_per_dof_synchronization[dof] != Synchronization::None) {
+                continue;
+            }
+
+            /* Step 1 feasibility boundaries and the earliest candidate total duration for this axis. */
+            const Block& block = blocks[dof];
+            double dof_duration = round_up_to_cycle(block.t_min, delta_time);
+            if (block.is_blocked(dof_duration)) {
+                // The next feasible cycle can only start at or after a blocked interval's right endpoint.
+                dof_duration = infinity;
+                /* Inspect the at most two optional infeasible intervals stored in the Block. */
+                for (const auto* interval: {&block.a, &block.b}) {
+                    if (!*interval) {
+                        continue;
+                    }
+                    /* First cycle at or beyond this interval's feasible right boundary. */
+                    const double candidate = round_up_to_cycle((*interval)->right, delta_time);
+                    if (candidate < dof_duration && !block.is_blocked(candidate)) {
+                        dof_duration = candidate;
+                    }
+                }
+            }
+
+            if (!std::isfinite(dof_duration)) {
+                /* Preserve the existing zero-limit error classification for an infeasible duration. */
+                const bool has_zero_limits = inp.max_acceleration[dof] == 0.0
+                    || inp_min_acceleration[dof] == 0.0 || inp.max_jerk[dof] == 0.0;
+                if constexpr (throw_error) {
+                    throw RuckigError("no feasible discrete duration for dof: " + std::to_string(dof) + " input: " + inp.to_string());
+                }
+                return has_zero_limits ? Result::ErrorZeroLimits : Result::ErrorSynchronizationCalculation;
+            }
+            if constexpr (return_error_at_maximal_duration) {
+                if (dof_duration > maximal_duration) {
+                    return Result::ErrorTrajectoryDuration;
+                }
+            }
+
+            /* The lower bound is updated only after the selected independent profile has been solved. */
+            const Result result = calculate_at_duration<throw_error>(inp, profiles[dof], dof, dof_duration, delta_time, true);
+            if (result != Result::Working) {
+                return result;
+            }
+            minimum_duration = std::max(minimum_duration.value_or(0.0), dof_duration);
+        }
+        return Result::Working;
+    }
+
+    bool synchronize(std::optional<double> t_min, double& t_sync, std::optional<size_t>& limiting_dof, Vector<Profile>& profiles, bool discrete_duration, double delta_time, bool discretize_independent) {
         // Check for (degrees_of_freedom == 1 && !t_min && !discrete_duration) is now outside
 
         // Possible t_syncs are the start times of the intervals and optional t_min
@@ -148,9 +360,13 @@ private:
                     continue;
                 }
 
-                const double remainder = std::fmod(possible_t_sync, delta_time); // in [0, delta_time)
-                if (remainder > eps) {
-                    possible_t_sync += delta_time - remainder;
+                if (discretize_independent) {
+                    possible_t_sync = round_up_to_cycle(possible_t_sync, delta_time);
+                } else {
+                    const double remainder = std::fmod(possible_t_sync, delta_time); // in [0, delta_time)
+                    if (remainder > eps) {
+                        possible_t_sync += delta_time - remainder;
+                    }
                 }
             }
         }
@@ -168,7 +384,9 @@ private:
                 if (inp_per_dof_synchronization[dof] == Synchronization::None) {
                     continue; // inner dof loop
                 }
-                if (blocks[dof].is_blocked(possible_t_sync)) {
+                // Accept only a reusable Step 1 boundary on this cycle; the strict lower bound remains unchanged.
+                if (blocks[dof].is_blocked(possible_t_sync)
+                    && (!discretize_independent || !get_aligned_profile(blocks[dof], possible_t_sync, delta_time))) {
                     is_blocked = true;
                     break; // inner dof loop
                 }
@@ -178,7 +396,7 @@ private:
             }
 
             t_sync = possible_t_sync;
-            if (*i == 3*degrees_of_freedom) { // Optional t_min
+            if (*i == 3*degrees_of_freedom || (discretize_independent && t_sync == 0.0)) {
                 limiting_dof = std::nullopt;
                 return true;
             }
@@ -229,6 +447,18 @@ public:
         traj.resize(0);
 #endif
 
+        const bool discrete_duration = (inp.duration_discretization == DurationDiscretization::Discrete);
+        bool discretize_independent {false};
+        if (discrete_duration && (inp.per_dof_synchronization || inp.synchronization == Synchronization::None)) {
+            for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+                const auto synchronization = inp.per_dof_synchronization ? (*inp.per_dof_synchronization)[dof] : inp.synchronization;
+                if (synchronization == Synchronization::None) {
+                    discretize_independent = true;
+                    break;
+                }
+            }
+        }
+
         for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
             auto& p = traj.profiles[0][dof];
 
@@ -245,7 +475,18 @@ public:
                 blocks[dof].t_min = 0.0;
                 blocks[dof].a = std::nullopt;
                 blocks[dof].b = std::nullopt;
+                if (discretize_independent) {
+                    p.brake.duration = 0.0;
+                    traj.independent_min_durations[dof] = 0.0;
+                }
                 continue;
+            }
+
+            if (discretize_independent) {
+                // Start with fresh intervals and braking time when reusing the calculator or trajectory.
+                blocks[dof].a.reset();
+                blocks[dof].b.reset();
+                p.brake.duration = 0.0;
             }
 
             // Calculate brake (if input exceeds or will exceed limits)
@@ -326,7 +567,6 @@ public:
             // std::cout << dof << " profile step1: " << blocks[dof].to_string() << std::endl;
         }
 
-        const bool discrete_duration = (inp.duration_discretization == DurationDiscretization::Discrete);
         if (degrees_of_freedom == 1 && !inp.minimum_duration && !discrete_duration) {
             traj.duration = blocks[0].t_min;
             traj.profiles[0][0] = blocks[0].p_min;
@@ -334,8 +574,19 @@ public:
             return Result::Working;
         }
 
+        // Independent Discretization: solve None DoFs before selecting the common duration.
+        auto minimum_duration = inp.minimum_duration;
+        if (discretize_independent) {
+            /* Propagate the independent planning result before entering common synchronization. */
+            const Result result = calculate_independent_durations<throw_error>(inp, traj.profiles[0], delta_time, minimum_duration);
+            if (result != Result::Working) {
+                return result;
+            }
+        }
+
         std::optional<size_t> limiting_dof; // The DoF that doesn't need step 2
-        const bool found_synchronization = synchronize(inp.minimum_duration, traj.duration, limiting_dof, traj.profiles[0], discrete_duration, delta_time);
+        const bool found_synchronization = synchronize(
+            minimum_duration, traj.duration, limiting_dof, traj.profiles[0], discrete_duration, delta_time, discretize_independent);
         if (!found_synchronization) {
             bool has_zero_limits = false;
             for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
@@ -360,27 +611,31 @@ public:
         }
 
         // None Synchronization
-        for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
-            if (inp.enabled[dof] && inp_per_dof_synchronization[dof] == Synchronization::None) {
-                traj.profiles[0][dof] = blocks[dof].p_min;
-                if (blocks[dof].t_min > traj.duration) {
-                    traj.duration = blocks[dof].t_min;
-                    limiting_dof = dof;
+        if (!discrete_duration) {
+            for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+                if (inp.enabled[dof] && inp_per_dof_synchronization[dof] == Synchronization::None) {
+                    traj.profiles[0][dof] = blocks[dof].p_min;
+                    if (blocks[dof].t_min > traj.duration) {
+                        traj.duration = blocks[dof].t_min;
+                        limiting_dof = dof;
+                    }
                 }
             }
         }
         traj.cumulative_times[0] = traj.duration;
 
         if constexpr (return_error_at_maximal_duration) {
-            if (traj.duration > 7.6e3) {
+            if (traj.duration > maximal_duration) {
                 return Result::ErrorTrajectoryDuration;
             }
         }
 
         if (traj.duration == 0.0) {
-            // Copy all profiles for end state
+            // Copy profiles for the end state, preserving disabled axes in the independent case.
             for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
-                traj.profiles[0][dof] = blocks[dof].p_min;
+                if (!discretize_independent || inp.enabled[dof]) {
+                    traj.profiles[0][dof] = blocks[dof].p_min;
+                }
             }
             return Result::Working;
         }
@@ -392,7 +647,12 @@ public:
         // Phase Synchronization
         if (limiting_dof && std::any_of(inp_per_dof_synchronization.begin(), inp_per_dof_synchronization.end(), [](Synchronization s){ return s == Synchronization::Phase; })) {
             const Profile& p_limiting = traj.profiles[0][limiting_dof.value()];
-            if (is_input_collinear(inp, p_limiting.direction, limiting_dof.value())) {
+            const double phase_tolerance = 2*eps * std::max(1.0, traj.duration);
+            const double limiting_duration = p_limiting.t_sum.back() + p_limiting.brake.duration + p_limiting.accel.duration;
+            // Phase timing can only be copied from a profile that already ends on the selected cycle.
+            if ((!discretize_independent || (limiting_duration <= traj.duration
+                    && same_aligned_cycle(limiting_duration, traj.duration, delta_time)))
+                && is_input_collinear(inp, p_limiting.direction, limiting_dof.value())) {
                 bool found_time_synchronization {true};
                 for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
                     if (!inp.enabled[dof] || dof == limiting_dof || inp_per_dof_synchronization[dof] != Synchronization::Phase) {
@@ -401,6 +661,12 @@ public:
 
                     Profile& p = traj.profiles[0][dof];
                     const double t_profile = traj.duration - p.brake.duration - p.accel.duration;
+                    // A blocked axis must reuse its own aligned boundary, not copy another axis's timing.
+                    if (discretize_independent && (blocks[dof].is_blocked(traj.duration)
+                        || std::abs(p_limiting.t_sum.back() - t_profile) > phase_tolerance)) {
+                        found_time_synchronization = false;
+                        break;
+                    }
 
                     p.t = p_limiting.t; // Copy timing information from limiting DoF
                     p.control_signs = p_limiting.control_signs;
@@ -458,63 +724,22 @@ public:
 
         // Time Synchronization
         for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
-            const bool skip_synchronization = inp_per_dof_synchronization[dof] == Synchronization::None || (dof == limiting_dof && !discrete_duration);
+            const bool skip_synchronization = inp_per_dof_synchronization[dof] == Synchronization::None
+                || (dof == limiting_dof && !discrete_duration);
             if (!inp.enabled[dof] || skip_synchronization) {
                 continue;
             }
 
-            Profile& p = traj.profiles[0][dof];
-            const double t_profile = traj.duration - p.brake.duration - p.accel.duration;
-
             if (inp_per_dof_synchronization[dof] == Synchronization::TimeIfNecessary && std::abs(inp.target_velocity[dof]) < eps && std::abs(inp.target_acceleration[dof]) < eps) {
-                p = blocks[dof].p_min;
+                traj.profiles[0][dof] = blocks[dof].p_min;
                 continue;
             }
 
-            // Check if the final time corresponds to an extremal profile calculated in step 1
-            // Use 2*eps because of numerical robustness in duration discretization
-            if (std::abs(traj.duration - blocks[dof].t_min) < 2*eps) {
-                p = blocks[dof].p_min;
-                continue;
-            } else if (blocks[dof].a && std::abs(traj.duration - blocks[dof].a->right) < 2*eps) {
-                p = blocks[dof].a->profile;
-                continue;
-            } else if (blocks[dof].b && std::abs(traj.duration - blocks[dof].b->right) < 2*eps) {
-                p = blocks[dof].b->profile;
-                continue;
+            const Result result = calculate_at_duration<throw_error>(
+                inp, traj.profiles[0][dof], dof, traj.duration, delta_time, discretize_independent);
+            if (result != Result::Working) {
+                return result;
             }
-
-            bool found_time_synchronization {false};
-            switch (inp_per_dof_control_interface[dof]) {
-                case ControlInterface::Position: {
-                    if (!std::isinf(inp.max_jerk[dof])) {
-                        PositionThirdOrderStep2 step2 {t_profile, p.p[0], p.v[0], p.a[0], p.pf, p.vf, p.af, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]};
-                        found_time_synchronization = step2.get_profile(p);
-                    } else if (!std::isinf(inp.max_acceleration[dof])) {
-                        PositionSecondOrderStep2 step2 {t_profile, p.p[0], p.v[0], p.pf, p.vf, inp.max_velocity[dof], inp_min_velocity[dof], inp.max_acceleration[dof], inp_min_acceleration[dof]};
-                        found_time_synchronization = step2.get_profile(p);
-                    } else {
-                        PositionFirstOrderStep2 step2 {t_profile, p.p[0], p.pf, inp.max_velocity[dof], inp_min_velocity[dof]};
-                        found_time_synchronization = step2.get_profile(p);
-                    }
-                } break;
-                case ControlInterface::Velocity: {
-                    if (!std::isinf(inp.max_jerk[dof])) {
-                        VelocityThirdOrderStep2 step2 {t_profile, p.v[0], p.a[0], p.vf, p.af, inp.max_acceleration[dof], inp_min_acceleration[dof], inp.max_jerk[dof]};
-                        found_time_synchronization = step2.get_profile(p);
-                    } else {
-                        VelocitySecondOrderStep2 step2 {t_profile, p.v[0], p.vf, inp.max_acceleration[dof], inp_min_acceleration[dof]};
-                        found_time_synchronization = step2.get_profile(p);
-                    }
-                } break;
-            }
-            if (!found_time_synchronization) {
-                if constexpr (throw_error) {
-                    throw RuckigError("error in step 2 in dof: " + std::to_string(dof) + " for t sync: " + std::to_string(traj.duration) + " input: " + inp.to_string());
-                }
-                return Result::ErrorSynchronizationCalculation;
-            }
-            // std::cout << dof << " profile step2: " << p.to_string() << std::endl;
         }
 
         return Result::Working;

@@ -450,7 +450,8 @@ TEST_CASE("discrete-independent-duration") {
 
     REQUIRE( ruckig.update(input, output) == Result::Working );
     const auto profiles = output.trajectory.get_profiles()[0];
-    const auto arrival_times = output.trajectory.get_independent_min_durations();
+    CHECK( output.trajectory.get_duration() == doctest::Approx(4.50) );
+    const std::array<double, 3> arrival_times {2.39, 4.50, 3.22};
     std::array<double, 3> position, velocity, acceleration;
     for (size_t dof = 0; dof < 3; ++dof) {
         CAPTURE(dof);
@@ -459,6 +460,255 @@ TEST_CASE("discrete-independent-duration") {
         CHECK( position[dof] == doctest::Approx(input.target_position[dof]) );
         CHECK( velocity[dof] == doctest::Approx(input.target_velocity[dof]) );
         CHECK( acceleration[dof] == doctest::Approx(input.target_acceleration[dof]) );
+    }
+
+    output.trajectory.at_time(4.50, position);
+    CHECK( position[0] == doctest::Approx(1.0 + 0.2 * (4.50 - 2.39)) );
+}
+
+TEST_CASE("discrete-independent-blocks") {
+    InputParameter<2> input;
+    Trajectory<2> trajectory;
+
+    input.current_position = {0.0, 0.0};
+    input.current_velocity = {1.0, 0.0};
+    input.target_position = {0.75, 1.2};
+    input.target_velocity = {1.0, 0.0};
+    input.max_velocity = {2.0, 1.0};
+    input.max_acceleration[0] = 1.0;
+    input.synchronization = Synchronization::None;
+    input.duration_discretization = DurationDiscretization::Discrete;
+
+    double delta_time = 0.6;
+    double duration = 3.0;
+    double none_duration = 1.2;
+    SUBCASE("each None axis checks its own block") {}
+    SUBCASE("a synchronized axis checks its block against the None lower bound") {
+        // Without the None lower bound, the Time axis could finish at 0.75 s.
+        delta_time = 0.25;
+        input.target_position[1] = 1.25;
+        none_duration = 1.25;
+        input.per_dof_synchronization = {{Synchronization::Time, Synchronization::None}};
+    }
+    SUBCASE("the user minimum does not lengthen independent profiles") {
+        input.minimum_duration = 3.01;
+        duration = 3.6;
+    }
+    SUBCASE("the user minimum is already aligned within floating-point precision") {
+        input.minimum_duration = 3.6;
+        duration = 3.6;
+    }
+
+    // The first axis cannot reach its target at times in the open interval (1.0, 3.0).
+    RuckigThrow<2> ruckig {delta_time};
+    REQUIRE( ruckig.calculate(input, trajectory) == Result::Working );
+    CHECK( trajectory.get_duration() == doctest::Approx(duration) );
+    CHECK( trajectory.get_independent_min_durations()[0] == doctest::Approx(2.0 * (std::sqrt(1.75) - 1.0)) );
+    const auto profiles = trajectory.get_profiles()[0];
+    CHECK( profiles[0].t_sum.back() == doctest::Approx(3.0) );
+    CHECK( profiles[1].t_sum.back() == doctest::Approx(none_duration) );
+}
+
+TEST_CASE("discrete-independent-mixed-phase") {
+    RuckigThrow<3> ruckig {0.5};
+    InputParameter<3> input;
+    Trajectory<3> trajectory;
+
+    input.current_position = {0.0, 0.0, 0.0};
+    input.target_position = {0.140625, 0.0703125, 0.25};
+    input.max_velocity = {1.0, 0.5, 1.0};
+    input.max_acceleration[0] = 1.0;
+    input.max_acceleration[1] = 0.5;
+    input.per_dof_synchronization = {{Synchronization::Phase, Synchronization::Phase, Synchronization::None}};
+    input.duration_discretization = DurationDiscretization::Discrete;
+
+    REQUIRE( ruckig.calculate(input, trajectory) == Result::Working );
+    CHECK( trajectory.get_duration() == doctest::Approx(1.0) );
+    const auto profiles = trajectory.get_profiles()[0];
+    CHECK( profiles[0].t_sum.back() == doctest::Approx(1.0) );
+    CHECK( profiles[1].t_sum.back() == doctest::Approx(1.0) );
+    CHECK( profiles[2].t_sum.back() == doctest::Approx(0.5) );
+}
+
+TEST_CASE("discrete-independent-brake") {
+    RuckigThrow<1> ruckig {0.2};
+    InputParameter<1> input;
+    Trajectory<1> trajectory;
+
+    input.current_position = {0.0};
+    input.current_acceleration = {2.0};
+    input.target_velocity = {1.05};
+    input.max_acceleration = {1.0};
+    input.max_jerk = {2.0};
+    input.control_interface = ControlInterface::Velocity;
+    input.synchronization = Synchronization::None;
+    input.duration_discretization = DurationDiscretization::Discrete;
+
+    REQUIRE( ruckig.calculate(input, trajectory) == Result::Working );
+    const auto profile = trajectory.get_profiles()[0][0];
+    CHECK( profile.brake.duration > 0.0 );
+    CHECK( trajectory.get_duration() == doctest::Approx(1.2) );
+    CHECK( profile.brake.duration + profile.t_sum.back() == doctest::Approx(1.2) );
+    double position, velocity, acceleration;
+    trajectory.at_time(1.2, position, velocity, acceleration);
+    CHECK( velocity == doctest::Approx(input.target_velocity[0]) );
+    CHECK( acceleration == doctest::Approx(input.target_acceleration[0]) );
+}
+
+TEST_CASE("discrete-independent-zero-limits") {
+    Ruckig<2> ruckig {0.5};
+    InputParameter<2> input;
+    Trajectory<2> trajectory;
+
+    input.current_position = {0.0, 7.0};
+    input.current_velocity = {1.0, 0.0};
+    input.target_position = {0.75, 0.0};
+    input.target_velocity = {1.0, 0.0};
+    input.max_velocity = {2.0, 1.0};
+    input.max_acceleration = {1.0, 1.0};
+    input.max_jerk = {0.0, 1.0};
+    input.enabled = {true, false};
+    input.synchronization = Synchronization::None;
+    input.duration_discretization = DurationDiscretization::Discrete;
+
+    // The first axis can only coast at its current velocity.
+    CHECK( ruckig.calculate(input, trajectory) == Result::ErrorZeroLimits );
+    input.target_position[0] = 1.0;
+    REQUIRE( ruckig.calculate(input, trajectory) == Result::Working );
+    CHECK( trajectory.get_duration() == doctest::Approx(1.0) );
+
+    input.current_velocity[0] = 0.0;
+    input.target_velocity[0] = 0.0;
+    input.target_position[0] = 0.0;
+    REQUIRE( ruckig.calculate(input, trajectory) == Result::Working );
+    CHECK( trajectory.get_duration() == 0.0 );
+    std::array<double, 2> position;
+    trajectory.at_time(0.0, position);
+    CHECK( array_eq(position, input.current_position) );
+
+    input.enabled[0] = false;
+    input.current_position[0] = 2.0;
+    REQUIRE( ruckig.calculate(input, trajectory) == Result::Working );
+    CHECK( trajectory.get_duration() == 0.0 );
+    trajectory.at_time(0.0, position);
+    CHECK( array_eq(position, input.current_position) );
+}
+
+TEST_CASE("discrete-independent-zero-limits-rounding") {
+    Ruckig<1> ruckig {0.1};
+    InputParameter<1> input;
+    Trajectory<1> trajectory;
+
+    input.current_position = {0.0};
+    input.current_velocity = {1.0};
+    input.target_velocity = {1.0};
+    input.max_velocity = {1.0};
+    input.max_acceleration = {1.0};
+    input.max_jerk = {0.0};
+    input.synchronization = Synchronization::None;
+    input.duration_discretization = DurationDiscretization::Discrete;
+
+    // Zero jerk permits only the coasting duration; preserve both adjacent cycle-boundary representations.
+    const double cycle_time = 3.0 * 0.1;
+    for (const double target: {0.3, cycle_time, std::nextafter(cycle_time, std::numeric_limits<double>::infinity())}) {
+        CAPTURE(target);
+        input.target_position = {target};
+        REQUIRE( ruckig.calculate(input, trajectory) == Result::Working );
+        CHECK( trajectory.get_duration() == target );
+        CHECK( trajectory.get_profiles()[0][0].t_sum.back() == target );
+        double position, velocity, acceleration;
+        trajectory.at_time(trajectory.get_duration(), position, velocity, acceleration);
+        CHECK( position == doctest::Approx(target) );
+        CHECK( velocity == doctest::Approx(1.0) );
+        CHECK( acceleration == doctest::Approx(0.0) );
+    }
+
+    input.target_position = {0.31};
+    CHECK( ruckig.calculate(input, trajectory) == Result::ErrorZeroLimits );
+}
+
+TEST_CASE("discrete-independent-mixed-rounding") {
+    // The two sides of the reconstructed cycle may differ by more than the legacy absolute tolerance.
+    for (const double delta_time: {0.1, 100.0}) {
+        // Reuse the calculator, input and output trajectory across all combinations.
+        Ruckig<3> ruckig {delta_time};
+        InputParameter<3> input;
+        Trajectory<3> trajectory;
+
+        input.current_position = {0.0, 0.0, 0.0};
+        input.current_velocity = {1.0, 1.0, 1.0};
+        input.target_velocity = {1.0, 1.0, 1.0};
+        input.max_velocity = {1.0, 1.0, 1.0};
+        input.max_acceleration = {1.0, 1.0, 1.0};
+        input.max_jerk = {0.0, 0.0, 0.0};
+        input.per_dof_synchronization = {{Synchronization::Time, Synchronization::Time, Synchronization::None}};
+        input.duration_discretization = DurationDiscretization::Discrete;
+
+        // Reconstruct cycle three and its immediate floating-point neighbors.
+        const double cycle_time = 3.0 * delta_time;
+        const double before = std::nextafter(cycle_time, 0.0);
+        const double after = std::nextafter(cycle_time, std::numeric_limits<double>::infinity());
+        const std::array<double, 3> aligned_times {before, cycle_time, after};
+        // Enumerate independent duration representations for both Time axes and the None axis.
+        for (const double time0: aligned_times) {
+            for (const double time1: aligned_times) {
+                for (const double none_time: aligned_times) {
+                    CAPTURE(delta_time);
+                    CAPTURE(time0);
+                    CAPTURE(time1);
+                    CAPTURE(none_time);
+                    input.target_position = {time0, time1, none_time};
+                    REQUIRE( ruckig.calculate(input, trajectory) == Result::Working );
+                    CHECK( trajectory.get_duration() == std::max({time0, time1, none_time}) );
+                    // Check the retained profiles and the sampled state at each axis's actual arrival.
+                    const auto profiles = trajectory.get_profiles()[0];
+                    std::array<double, 3> position, velocity, acceleration;
+                    for (size_t dof = 0; dof < 3; ++dof) {
+                        CHECK( profiles[dof].t_sum.back() == input.target_position[dof] );
+                        trajectory.at_time(input.target_position[dof], position, velocity, acceleration);
+                        CHECK( position[dof] == doctest::Approx(input.target_position[dof]) );
+                        CHECK( velocity[dof] == doctest::Approx(1.0) );
+                        CHECK( acceleration[dof] == doctest::Approx(0.0) );
+                    }
+                }
+            }
+        }
+
+        // Phase must not copy a different duration onto an axis that can only coast at its Step 1 boundary.
+        input.per_dof_synchronization = {{Synchronization::Phase, Synchronization::Phase, Synchronization::None}};
+        input.target_position = {before, cycle_time, before};
+        REQUIRE( ruckig.calculate(input, trajectory) == Result::Working );
+        CHECK( trajectory.get_duration() == cycle_time );
+        CHECK( trajectory.get_profiles()[0][0].t_sum.back() == before );
+        CHECK( trajectory.get_profiles()[0][1].t_sum.back() == cycle_time );
+        CHECK( trajectory.get_profiles()[0][2].t_sum.back() == before );
+        input.per_dof_synchronization = {{Synchronization::Time, Synchronization::Time, Synchronization::None}};
+
+        // A same-cycle user minimum must not force an impossible Step 2 on the coasting axes.
+        input.target_position = {before, before, before};
+        input.minimum_duration = after;
+        REQUIRE( ruckig.calculate(input, trajectory) == Result::Working );
+        CHECK( trajectory.get_duration() == after );
+        CHECK( trajectory.get_profiles()[0][0].t_sum.back() == before );
+        input.minimum_duration.reset();
+
+        // The exception is restricted to the same cycle and its adjacent representations.
+        input.target_position = {cycle_time, cycle_time, 4.0 * delta_time};
+        CHECK( ruckig.calculate(input, trajectory) == Result::ErrorZeroLimits );
+        input.target_position = {4.0 * delta_time, 4.0 * delta_time, cycle_time};
+        REQUIRE( ruckig.calculate(input, trajectory) == Result::Working );
+        CHECK( trajectory.get_duration() == 4.0 * delta_time );
+        input.target_position = {3.1 * delta_time, cycle_time, cycle_time};
+        CHECK( ruckig.calculate(input, trajectory) == Result::ErrorZeroLimits );
+        input.target_position = {cycle_time, cycle_time, 3.1 * delta_time};
+        CHECK( ruckig.calculate(input, trajectory) == Result::ErrorZeroLimits );
+        input.target_position = {std::nextafter(before, 0.0), cycle_time, cycle_time};
+        CHECK( ruckig.calculate(input, trajectory) == Result::ErrorZeroLimits );
+        input.target_position = {cycle_time, cycle_time, std::nextafter(after, std::numeric_limits<double>::infinity())};
+        CHECK( ruckig.calculate(input, trajectory) == Result::ErrorZeroLimits );
+        input.target_position = {cycle_time, cycle_time, cycle_time};
+        input.minimum_duration = 3.1 * delta_time;
+        CHECK( ruckig.calculate(input, trajectory) == Result::ErrorZeroLimits );
     }
 }
 
