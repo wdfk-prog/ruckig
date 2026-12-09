@@ -434,6 +434,34 @@ TEST_CASE("enabled") {
     CHECK( output.trajectory.get_duration() == doctest::Approx(3.6578610221) );
 }
 
+TEST_CASE("discrete-independent-duration") {
+    RuckigThrow<3> ruckig {0.01};
+    InputParameter<3> input;
+    OutputParameter<3> output;
+
+    input.current_position = {0.0, 0.0, 0.0};
+    input.target_position = {1.0, -3.0, 2.0};
+    input.target_velocity = {0.2, 0.2, 0.2};
+    input.max_velocity = {1.0, 1.0, 1.0};
+    input.max_acceleration = {2.0, 2.0, 2.0};
+    input.max_jerk = {1.8, 2.4, 2.0};
+    input.synchronization = Synchronization::None;
+    input.duration_discretization = DurationDiscretization::Discrete;
+
+    REQUIRE( ruckig.update(input, output) == Result::Working );
+    const auto profiles = output.trajectory.get_profiles()[0];
+    const auto arrival_times = output.trajectory.get_independent_min_durations();
+    std::array<double, 3> position, velocity, acceleration;
+    for (size_t dof = 0; dof < 3; ++dof) {
+        CAPTURE(dof);
+        CHECK( profiles[dof].t_sum.back() == doctest::Approx(arrival_times[dof]) );
+        output.trajectory.at_time(arrival_times[dof], position, velocity, acceleration);
+        CHECK( position[dof] == doctest::Approx(input.target_position[dof]) );
+        CHECK( velocity[dof] == doctest::Approx(input.target_velocity[dof]) );
+        CHECK( acceleration[dof] == doctest::Approx(input.target_acceleration[dof]) );
+    }
+}
+
 TEST_CASE("phase-synchronization") {
     RuckigThrow<3> ruckig {0.005};
     InputParameter<3> input;

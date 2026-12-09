@@ -458,7 +458,7 @@ public:
 
         // Time Synchronization
         for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
-            const bool skip_synchronization = (dof == limiting_dof || inp_per_dof_synchronization[dof] == Synchronization::None) && !discrete_duration;
+            const bool skip_synchronization = inp_per_dof_synchronization[dof] == Synchronization::None || (dof == limiting_dof && !discrete_duration);
             if (!inp.enabled[dof] || skip_synchronization) {
                 continue;
             }
