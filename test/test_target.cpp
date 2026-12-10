@@ -1,7 +1,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT
 #include <doctest/doctest.h>
 
+#include <cmath>
 #include <deque>
+#include <limits>
 #include <random>
 #include <optional>
 #include "randomizer.hpp"
@@ -383,6 +385,149 @@ TEST_CASE("input-validation") {
     CHECK_THROWS_WITH_AS( ruckig.validate_input(input), doctest::Contains("will exceed its maximum velocity"), RuckigError);
     CHECK_FALSE( ruckig.validate_input<false>(input) );
 }
+
+TEST_CASE("input-validation-velocity-feasibility-issue-228") {
+    Ruckig<1> ruckig {0.01}; // Result-based validation and calculation.
+    RuckigThrow<1> ruckig_throw {0.01}; // Exception-based validation.
+    InputParameter<1> input; // Original issue input.
+    input.current_position = {-3.446};
+    input.current_velocity = {0.551};
+    input.current_acceleration = {2.159};
+    input.target_position = {1.382};
+    input.target_velocity = {2.516};
+    input.target_acceleration = {-2.2};
+    input.max_velocity = {3.0};
+    input.max_acceleration = {4.0};
+    input.max_jerk = {5.0};
+
+    // The represented double target needs a peak velocity slightly above 3.0.
+    CHECK_FALSE(ruckig.validate_input<false>(input));
+    CHECK_THROWS_WITH_AS(ruckig_throw.validate_input(input),
+        doctest::Contains("will exceed its maximum velocity limit"), RuckigError);
+    Trajectory<1> trajectory; // Output used to check error propagation from validation.
+    CHECK(ruckig.calculate(input, trajectory) == Result::ErrorInvalidInput);
+
+    // Check the neighboring represented velocities without changing the requested acceleration.
+    input.target_velocity[0] = std::nextafter(2.516, 0.0);
+    CHECK(ruckig.validate_input<false>(input));
+    input.target_velocity[0] = std::nextafter(2.516, 3.0);
+    CHECK_FALSE(ruckig.validate_input<false>(input));
+    input.target_velocity[0] = 2.516;
+    input.target_acceleration[0] = std::nextafter(-2.2, 0.0);
+    CHECK(ruckig.validate_input<false>(input));
+}
+
+
+TEST_CASE("input-validation-velocity-feasibility-directions") {
+    for (bool current_state: {false, true}) { // Select target or current-state validation.
+        for (double direction: {-1.0, 1.0}) { // Reflect the upper/lower velocity boundary.
+            CAPTURE(current_state);
+            CAPTURE(direction);
+            InputParameter<1> input; // Asymmetric limits isolate the selected direction.
+            input.current_position = {0.0};
+            input.target_position = {1.0};
+            input.max_velocity = {direction > 0.0 ? 3.0 : 4.0};
+            input.min_velocity = std::array<double, 1>{direction > 0.0 ? -4.0 : -3.0};
+            input.max_acceleration = {4.0};
+            input.max_jerk = {5.0};
+
+            // Reflect the same feasibility boundary into each checked direction and state.
+            auto& velocity = current_state ? input.current_velocity[0] : input.target_velocity[0]; // Selected velocity.
+            auto& acceleration = current_state ? input.current_acceleration[0] : input.target_acceleration[0]; // Acceleration.
+            velocity = direction * 2.516;
+            acceleration = direction * (current_state ? 2.2 : -2.2);
+            CHECK_FALSE(input.validate<false>(true, true));
+            CHECK(input.validate<false>(!current_state, current_state));
+            CHECK(input.validate<false>(false, false));
+            velocity = direction * std::nextafter(2.516, 0.0);
+            CHECK(input.validate<false>(true, true));
+            velocity = direction * std::nextafter(2.516, 3.0);
+            CHECK_FALSE(input.validate<false>(true, true));
+
+            // Preserve zero/infinite jerk and velocity-control validation policies.
+            velocity = direction * 3.0;
+            input.max_jerk = {0.0};
+            CHECK(input.validate<false>(true, true));
+            input.max_jerk = {std::numeric_limits<double>::infinity()};
+            CHECK(input.validate<false>(true, true));
+            input.max_jerk = {5.0};
+            input.control_interface = ControlInterface::Velocity;
+            CHECK(input.validate<false>(true, true));
+            input.control_interface = ControlInterface::Position;
+            input.per_dof_control_interface = std::array<ControlInterface, 1>{ControlInterface::Velocity};
+            CHECK(input.validate<false>(true, true));
+        }
+    }
+}
+
+
+TEST_CASE("input-validation-velocity-feasibility-exact-boundary") {
+    InputParameter<1> input; // Exact binary boundary and cancellation cases.
+    input.current_position = {0.0};
+    input.target_position = {1.0};
+    input.max_velocity = {0.1};
+    input.max_acceleration = {0.1};
+    input.max_jerk = {0.1};
+    input.target_acceleration = {-0.1};
+
+    // The represented inputs satisfy a*a/(2*j) == vMax/2 exactly, despite rounded division.
+    input.target_velocity = {0.05};
+    CHECK(input.validate<false>());
+    input.target_velocity = {std::nextafter(0.05, 0.0)};
+    CHECK(input.validate<false>());
+    input.target_velocity = {std::nextafter(0.05, 0.1)};
+    CHECK_FALSE(input.validate<false>());
+
+    // A very small remaining term decides the sign after exact cancellation of the large terms.
+    input.max_velocity = {1.0};
+    input.max_acceleration = {1.0};
+    input.max_jerk = {0.5};
+    input.target_acceleration = {-1.0};
+    input.target_velocity = {0.0};
+    CHECK(input.validate<false>());
+    input.target_velocity = {std::ldexp(1.0, -200)};
+    CHECK_FALSE(input.validate<false>());
+    input.target_velocity = {-std::ldexp(1.0, -200)};
+    CHECK(input.validate<false>());
+}
+
+
+TEST_CASE("input-validation-velocity-feasibility-extreme-scale") {
+    for (int exponent: {-1073, -600, 600, 1023}) { // Binary64 subnormal and extreme normal scales.
+        CAPTURE(exponent);
+        InputParameter<1> input; // Scale-dependent boundary with fixed ratios.
+        input.current_position = {0.0};
+        input.target_position = {1.0};
+        // These binary powers have an exact boundary even when a*a or 2*j cannot be represented.
+        const double limit = std::ldexp(1.0, exponent); // Common acceleration, velocity, and jerk magnitude.
+        const double boundary = limit / 2; // Exactly representable target velocity on the boundary.
+        input.max_velocity = {limit};
+        input.max_acceleration = {limit};
+        input.max_jerk = {limit};
+        input.target_acceleration = {-limit};
+        input.target_velocity = {boundary};
+        CHECK(input.validate<false>());
+        input.target_velocity = {std::nextafter(boundary, 0.0)};
+        CHECK(input.validate<false>());
+        input.target_velocity = {std::nextafter(boundary, limit)};
+        CHECK_FALSE(input.validate<false>());
+    }
+
+    // The available margin can overflow, while the exact feasibility comparison is still well-defined.
+    const double largest = std::numeric_limits<double>::max(); // Largest finite double.
+    InputParameter<1> input; // Available margin exceeds the finite double range.
+    input.current_position = {0.0};
+    input.target_position = {1.0};
+    input.max_velocity = {largest};
+    input.max_acceleration = {largest};
+    input.max_jerk = {largest};
+    input.target_velocity = {-largest};
+    input.target_acceleration = {-largest};
+    CHECK(input.validate<false>());
+    input.max_velocity = {std::numeric_limits<double>::infinity()};
+    CHECK(input.validate<false>());
+}
+
 
 TEST_CASE("enabled") {
     RuckigThrow<DynamicDOFs> ruckig {3, 0.005};

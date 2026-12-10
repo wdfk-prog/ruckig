@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <iomanip>
 #include <limits>
 #include <optional>
@@ -39,6 +41,105 @@ class InputParameter {
 
     inline static double v_at_a_zero(double v0, double a0, double j) {
         return v0 + (a0 * a0) / (2 * j);
+    }
+
+    /**
+     * @brief Check whether the velocity needed to reach zero acceleration exceeds an upper limit.
+     * @param v Velocity in the direction of the checked limit.
+     * @param a Acceleration, with either sign.
+     * @param j Positive jerk limit.
+     * @param vMax Velocity limit in the direction of the check.
+     * @return True if the required velocity margin exceeds the available margin.
+     * @note The finite-input predicate assumes binary floating-point arithmetic, round-to-nearest,
+     *       correctly rounded fma, gradual underflow, and evaluation in double precision without reassociation.
+     */
+    inline static bool exceeds_velocity_limit(double v, double a, double j, double vMax) {
+        // Keep the existing behavior for non-finite inputs and infinite limits.
+        if (!std::isfinite(v) || !std::isfinite(a) || !std::isfinite(j) || !std::isfinite(vMax)) {
+            return v_at_a_zero(v, a, j) > vMax;
+        }
+
+        const double a_squared = a * a; // Numerator of the required velocity margin.
+        const double twice_jerk = 2 * j; // Denominator of the required velocity margin.
+        const double available = vMax - v; // Remaining velocity margin.
+        if (std::isnormal(a_squared) && std::isnormal(twice_jerk) && std::isnormal(available)) {
+            const double required = a_squared / twice_jerk; // Velocity change until acceleration is zero.
+            if (std::isnormal(required)) {
+                // The error bound only selects the fast path, not a relaxed velocity limit.
+                const double error_bound = 8 * std::numeric_limits<double>::epsilon() * std::max(required, std::abs(available));
+                if (std::abs(required - available) > error_bound) {
+                    return required > available;
+                }
+            }
+        }
+
+        // Determine the sign of a*a - 2*j*vMax + 2*j*v using scaled exact products.
+        //! Exact product represented by two mantissa components and a common binary exponent.
+        struct ScaledProduct {
+            double high; ///< Rounded product of the normalized operands.
+            double low; ///< Exact product residual returned by fma.
+            int exponent; ///< Common binary exponent of high and low.
+        };
+
+        // Build a scaled product without overflowing or underflowing the original operands.
+        const auto scaled_product = [](double x, double y, int extra_exponent) -> ScaledProduct {
+            if (x == 0.0 || y == 0.0) {
+                return {0.0, 0.0, std::numeric_limits<int>::min()};
+            }
+            int x_exponent; // Binary exponent of the first operand.
+            int y_exponent; // Binary exponent of the second operand.
+            const double x_mantissa = std::frexp(x, &x_exponent); // Signed normalized first operand.
+            const double y_mantissa = std::frexp(y, &y_exponent); // Signed normalized second operand.
+            const double high = x_mantissa * y_mantissa; // Rounded mantissa product.
+            return {high, std::fma(x_mantissa, y_mantissa, -high), x_exponent + y_exponent + extra_exponent};
+        };
+
+        const std::array<ScaledProduct, 3> products {{ // Signed terms of the feasibility expression.
+            scaled_product(a, a, 0),
+            scaled_product(-j, vMax, 1),
+            scaled_product(j, v, 1)
+        }};
+        const int exponent = std::max({products[0].exponent, products[1].exponent, products[2].exponent}); // Common scale.
+        // Two normalized products can cancel only if their exponents are close. A nonzero difference
+        // of such products is at least one quantum of their exact mantissa products. A term more
+        // than 2*digits+4 bits below the largest exponent can affect the sign only after exact cancellation.
+        constexpr int exponent_window = 2 * std::numeric_limits<double>::digits + 4;
+        std::array<double, 6> expansion {}; // Nonoverlapping components, from least to most significant.
+        size_t count {0}; // Number of nonzero components in the expansion.
+        bool omitted_positive {false}; // Sign of the far smaller term if the leading terms cancel exactly.
+
+        for (const auto& product: products) { // Add each signed product to the expansion.
+            if (product.high == 0.0) {
+                continue;
+            }
+            const int shift = product.exponent - exponent; // Scale relative to the largest product.
+            if (shift < -exponent_window) {
+                omitted_positive = product.high > 0.0;
+                continue;
+            }
+
+            // Grow the expansion using error-free TwoSum for each of the two product components.
+            for (double component: std::array<double, 2>{product.low, product.high}) { // Residual, then leading part.
+                double q = std::ldexp(component, shift); // Carry at the common exponent.
+                size_t next_count {0}; // Number of retained residuals after this component is added.
+                for (size_t i = 0; i < count; ++i) { // Traverse the existing expansion in increasing significance.
+                    const double sum = q + expansion[i]; // Rounded sum of the carry and current component.
+                    const double b = sum - q; // Rounded contribution of the current component.
+                    const double residual = (q - (sum - b)) + (expansion[i] - b); // Exact rounding error.
+                    if (residual != 0.0) {
+                        expansion[next_count++] = residual;
+                    }
+                    q = sum;
+                }
+                if (q != 0.0) {
+                    expansion[next_count++] = q;
+                }
+                count = next_count;
+            }
+        }
+
+        // Only one omitted nonzero term can remain if the retained terms cancel exactly.
+        return count != 0 ? expansion[count - 1] > 0.0 : omitted_positive;
     }
 
     void initialize() {
@@ -305,13 +406,13 @@ public:
                 }
 
                 if (check_current_state_within_limits) {
-                    if (a0 > 0 && jMax > 0 && v_at_a_zero(v0, a0, jMax) > vMax) {
+                    if (a0 > 0 && jMax > 0 && exceeds_velocity_limit(v0, a0, jMax, vMax)) {
                         if constexpr (throw_validation_error) {
                             throw RuckigError("DoF " + std::to_string(dof) + " will inevitably reach a velocity " + std::to_string(v_at_a_zero(v0, a0, jMax)) + " from the current kinematic state that will exceed its maximum velocity limit " + std::to_string(vMax) + ".");
                         }
                         return false;
                     }
-                    if (a0 < 0 && jMax > 0 && v_at_a_zero(v0, a0, -jMax) < vMin) {
+                    if (a0 < 0 && jMax > 0 && exceeds_velocity_limit(-v0, a0, jMax, -vMin)) {
                         if constexpr (throw_validation_error) {
                             throw RuckigError("DoF " + std::to_string(dof) + " will inevitably reach a velocity " + std::to_string(v_at_a_zero(v0, a0, -jMax)) + " from the current kinematic state that will undercut its minimum velocity limit " + std::to_string(vMin) + ".");
                         }
@@ -319,13 +420,13 @@ public:
                     }
                 }
                 if (check_target_state_within_limits) {
-                    if (af < 0 && jMax > 0 && v_at_a_zero(vf, af, jMax) > vMax) {
+                    if (af < 0 && jMax > 0 && exceeds_velocity_limit(vf, af, jMax, vMax)) {
                         if constexpr (throw_validation_error) {
                             throw RuckigError("DoF " + std::to_string(dof) + " will inevitably have reached a velocity " + std::to_string(v_at_a_zero(vf, af, jMax)) + " from the target kinematic state that will exceed its maximum velocity limit " + std::to_string(vMax) + ".");
                         }
                         return false;
                     }
-                    if (af > 0 && jMax > 0 && v_at_a_zero(vf, af, -jMax) < vMin) {
+                    if (af > 0 && jMax > 0 && exceeds_velocity_limit(-vf, af, jMax, -vMin)) {
                         if constexpr (throw_validation_error) {
                             throw RuckigError("DoF " + std::to_string(dof) + " will inevitably have reached a velocity " + std::to_string(v_at_a_zero(vf, af, -jMax)) + " from the target kinematic state that will undercut its minimum velocity limit " + std::to_string(vMin) + ".");
                         }
