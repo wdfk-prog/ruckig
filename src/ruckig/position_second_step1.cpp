@@ -38,8 +38,7 @@ void PositionSecondOrderStep1::time_none(ProfileIter& profile, double vMax, doub
             profile->t[6] = 0;
 
             if (profile->check_for_second_order<ControlSigns::UDDU, ReachedLimits::NONE>(aMax, aMin, vMax, vMin)) {
-                add_profile(profile);
-                if (return_after_found) {
+                if (!add_profile(profile) || return_after_found) {
                     return;
                 }
             }
@@ -129,12 +128,18 @@ bool PositionSecondOrderStep1::get_profile(const Profile& input, Block& block) {
 
     } else {
         time_none(profile, _vMax, _vMin, _aMax, _aMin, false);
+        if (profile == valid_profiles.end()) { return false; }
         time_none(profile, _vMin, _vMax, _aMin, _aMax, false);
+        if (profile == valid_profiles.end()) { return false; }
         time_acc0(profile, _vMax, _vMin, _aMax, _aMin, false);
+        if (profile == valid_profiles.end()) { return false; }
         time_acc0(profile, _vMin, _vMax, _aMin, _aMax, false);
     }
 
 return_block:
+    if (profile == valid_profiles.end()) {
+        return false;
+    }
     return Block::calculate_block(block, valid_profiles, std::distance(start, profile));
 }
 

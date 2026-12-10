@@ -21,7 +21,89 @@ class Block {
         valid_profile_counter -= 1;
     }
 
+    /**
+     * @brief Detect numerically redundant limit classifications of a validated trajectory.
+     * @tparam third_order Compare jerk for third-order profiles, acceleration otherwise.
+     * @param lhs Previously accepted profile from the same Step 1 search.
+     * @param rhs Validated candidate sharing the same input boundary states.
+     * @return True if distinct limit classifications meet the direction, control and timing merge criteria.
+     * @note This is a numerical comparison, not a proof of mathematical equivalence.
+     */
+    template<bool third_order>
+    static bool equivalent_profile(const Profile& lhs, const Profile& rhs) {
+        // Keep same-limit roots and opposite directions for the existing interval pairing.
+        if (lhs.limits == rhs.limits || lhs.direction != rhs.direction || lhs.control_signs != rhs.control_signs) {
+            return false;
+        }
+
+        // Use the existing 32-epsilon scale, capped at one second and reduced for short trajectories.
+        const double tolerance = 32 * std::numeric_limits<double>::epsilon()
+            * std::min(1.0, std::max(lhs.t_sum.back(), rhs.t_sum.back()));
+        if (std::abs(lhs.t_sum.back() - rhs.t_sum.back()) > tolerance) {
+            return false;
+        }
+
+        // Compare the actual control sequence and its switching times, not only the total duration.
+        size_t i {0}, k {0}; // Next segment in each candidate.
+        while (i < lhs.t.size() || k < rhs.t.size()) {
+            while (i < lhs.t.size() && lhs.t[i] <= tolerance) { ++i; }
+            while (k < rhs.t.size() && rhs.t[k] <= tolerance) { ++k; }
+            if (i == lhs.t.size() || k == rhs.t.size()) {
+                return i == lhs.t.size() && k == rhs.t.size();
+            }
+
+            // A third-order segment has constant jerk; a second-order segment has constant acceleration.
+            const double control = third_order ? lhs.j[i] : lhs.a[i];
+            if (control != (third_order ? rhs.j[k] : rhs.a[k])) {
+                return false;
+            }
+
+            // Consecutive equal-control segments separated by a rounding-sized plateau form one segment.
+            do { ++i; } while (i < lhs.t.size()
+                && (lhs.t[i] <= tolerance || (third_order ? lhs.j[i] : lhs.a[i]) == control));
+            do { ++k; } while (k < rhs.t.size()
+                && (rhs.t[k] <= tolerance || (third_order ? rhs.j[k] : rhs.a[k]) == control));
+            if (std::abs(lhs.t_sum[i - 1] - rhs.t_sum[k - 1]) > tolerance) {
+                return false;
+            }
+        }
+        return true;
+    }
+
 public:
+    /**
+     * @brief Admit a validated candidate or reuse its scratch slot if it is redundant.
+     * @tparam third_order Compare jerk for third-order profiles, acceleration otherwise.
+     * @tparam N Candidate array capacity, including one scratch slot.
+     * @param valid_profiles Array containing the accepted prefix and the scratch profile.
+     * @param profile Iterator to the validated scratch profile; advanced only for a new candidate.
+     * @return True if another probe is possible; false if the scratch slot is exhausted.
+     * @note On false, profile equals end() and must not be dereferenced or passed to another probe.
+     */
+    template<bool third_order, size_t N>
+    static bool add_profile(const std::array<Profile, N>& valid_profiles, typename std::array<Profile, N>::iterator& profile) {
+        if (profile == valid_profiles.cend()) {
+            return false;
+        }
+
+        // Scan the accepted prefix, preserving the first validated representation and its order.
+        for (auto it = valid_profiles.cbegin(); it != profile; ++it) {
+            if (equivalent_profile<third_order>(*it, *profile)) {
+                return true;
+            }
+        }
+
+        // Preserve the accepted profile as the boundary source for the next probe.
+        const auto prev_profile = profile;
+        ++profile;
+        if (profile == valid_profiles.cend()) {
+            // The mathematical candidate bound was exceeded; do not truncate the candidate set.
+            return false;
+        }
+        profile->set_boundary(*prev_profile);
+        return true;
+    }
+
     struct Interval {
         double left, right; // [s]
         Profile profile; // Profile corresponding to right (end) time
@@ -62,6 +144,11 @@ public:
         // for (size_t i = 0; i < valid_profile_counter; ++i) {
         //     std::cout << valid_profiles[i].t_sum.back() << " " << valid_profiles[i].to_string() << std::endl;
         // }
+
+        // Reject an invalid count before forming an iterator or reading the candidate array.
+        if (valid_profile_counter > N) {
+            return false;
+        }
 
         if (valid_profile_counter == 1) {
             block.set_min_profile(valid_profiles[0]);

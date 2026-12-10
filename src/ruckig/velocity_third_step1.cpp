@@ -38,8 +38,7 @@ void VelocityThirdOrderStep1::time_none(ProfileIter& profile, double aMax, doubl
             profile->t[6] = 0;
 
             if (profile->check_for_velocity<ControlSigns::UDDU, ReachedLimits::NONE>(jMax, aMax, aMin)) {
-                add_profile(profile);
-                if (return_after_found) {
+                if (!add_profile(profile) || return_after_found) {
                     return;
                 }
             }
@@ -128,12 +127,18 @@ bool VelocityThirdOrderStep1::get_profile(const Profile& input, Block& block) {
 
     } else {
         time_none(profile, _aMax, _aMin, _jMax, false);
+        if (profile == valid_profiles.end()) { return false; }
         time_none(profile, _aMin, _aMax, -_jMax, false);
+        if (profile == valid_profiles.end()) { return false; }
         time_acc0(profile, _aMax, _aMin, _jMax, false);
+        if (profile == valid_profiles.end()) { return false; }
         time_acc0(profile, _aMin, _aMax, -_jMax, false);
     }
 
 return_block:
+    if (profile == valid_profiles.end()) {
+        return false;
+    }
     return Block::calculate_block(block, valid_profiles, std::distance(start, profile));
 }
 

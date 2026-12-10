@@ -103,8 +103,7 @@ void PositionThirdOrderStep1::time_acc0_acc1(ProfileIter& profile, double vMax, 
             profile->t[6] = profile->t[4] + af/jMax;
 
             if (profile->check<ControlSigns::UDDU, ReachedLimits::ACC0_ACC1, true>(jMax, vMax, vMin, aMax, aMin)) {
-                add_profile(profile);
-                if (return_after_found) {
+                if (!add_profile(profile) || return_after_found) {
                     return;
                 }
             }
@@ -208,8 +207,7 @@ void PositionThirdOrderStep1::time_all_none_acc0_acc1(ProfileIter& profile, doub
         profile->t[6] = -h0 + t/2 + af/jMax;
 
         if (profile->check<ControlSigns::UDDU, ReachedLimits::NONE>(jMax, vMax, vMin, aMax, aMin)) {
-            add_profile(profile);
-            if (return_after_found) {
+            if (!add_profile(profile) || return_after_found) {
                 return;
             }
         }
@@ -238,8 +236,7 @@ void PositionThirdOrderStep1::time_all_none_acc0_acc1(ProfileIter& profile, doub
         profile->t[6] = (af - aMax)/jMax + t;
 
         if (profile->check<ControlSigns::UDDU, ReachedLimits::ACC0>(jMax, vMax, vMin, aMax, aMin)) {
-            add_profile(profile);
-            if (return_after_found) {
+            if (!add_profile(profile) || return_after_found) {
                 return;
             }
         }
@@ -284,8 +281,7 @@ void PositionThirdOrderStep1::time_all_none_acc0_acc1(ProfileIter& profile, doub
         profile->t[6] = (af - aMin)/jMax;
 
         if (profile->check<ControlSigns::UDDU, ReachedLimits::ACC1, true>(jMax, vMax, vMin, aMax, aMin)) {
-            add_profile(profile);
-            if (return_after_found) {
+            if (!add_profile(profile) || return_after_found) {
                 return;
             }
         }
@@ -543,10 +539,15 @@ bool PositionThirdOrderStep1::get_profile(const Profile& input, Block& block) {
 
     } else {
         time_all_none_acc0_acc1(profile, _vMax, _vMin, _aMax, _aMin, _jMax, false);
+        if (profile == valid_profiles.end()) { return false; }
         time_all_none_acc0_acc1(profile, _vMin, _vMax, _aMin, _aMax, -_jMax, false);
+        if (profile == valid_profiles.end()) { return false; }
         time_acc0_acc1(profile, _vMax, _vMin, _aMax, _aMin, _jMax, false);
+        if (profile == valid_profiles.end()) { return false; }
         time_acc0_acc1(profile, _vMin, _vMax, _aMin, _aMax, -_jMax, false);
+        if (profile == valid_profiles.end()) { return false; }
         time_all_vel(profile, _vMax, _vMin, _aMax, _aMin, _jMax, false);
+        if (profile == valid_profiles.end()) { return false; }
         time_all_vel(profile, _vMin, _vMax, _aMin, _aMax, -_jMax, false);
     }
 
@@ -569,6 +570,9 @@ bool PositionThirdOrderStep1::get_profile(const Profile& input, Block& block) {
     }
 
 return_block:
+    if (profile == valid_profiles.end()) {
+        return false;
+    }
     return Block::calculate_block(block, valid_profiles, std::distance(start, profile));
 }
 

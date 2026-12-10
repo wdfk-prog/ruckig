@@ -39,10 +39,13 @@ class PositionThirdOrderStep1 {
     // Only for zero-limits case
     bool time_all_single_step(Profile* profile, double vMax, double vMin, double aMax, double aMin, double jMax) const;
 
-    inline void add_profile(ProfileIter& profile) const {
-        const auto prev_profile = profile;
-        ++profile;
-        profile->set_boundary(*prev_profile);
+    /**
+     * @brief Admit a validated candidate or reuse its slot for a redundant classification.
+     * @param profile Current probe; advanced only when accepting a new candidate.
+     * @return True if another probe is possible; false if profile reaches end().
+     */
+    inline bool add_profile(ProfileIter& profile) const {
+        return Block::add_profile<true>(valid_profiles, profile);
     }
 
 public:
@@ -110,10 +113,13 @@ class PositionSecondOrderStep1 {
     // Only for zero-limits case
     bool time_all_single_step(Profile* profile, double vMax, double vMin, double aMax, double aMin) const;
 
-    inline void add_profile(ProfileIter& profile) const {
-        const auto prev_profile = profile;
-        ++profile;
-        profile->set_boundary(*prev_profile);
+    /**
+     * @brief Admit a validated candidate or reuse its slot for a redundant classification.
+     * @param profile Current probe; advanced only when accepting a new candidate.
+     * @return True if another probe is possible; false if profile reaches end().
+     */
+    inline bool add_profile(ProfileIter& profile) const {
+        return Block::add_profile<false>(valid_profiles, profile);
     }
 
 public:
