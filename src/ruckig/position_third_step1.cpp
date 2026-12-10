@@ -440,6 +440,13 @@ void PositionThirdOrderStep1::time_none_two_step(ProfileIter& profile, double vM
         profile->t[5] = 0;
         profile->t[6] = 0;
 
+        // A zero-time single step cannot correct a boundary mismatch outside the standstill tolerance.
+        // Reject it so that Step 1 can try the opposite jerk direction instead of blocking Step 2.
+        if (profile->t[0] == 0.0 && (std::abs(pd) >= DBL_EPSILON || std::abs(vf - v0) >= DBL_EPSILON
+            || std::abs(af - a0) >= DBL_EPSILON)) {
+            return;
+        }
+
         if (profile->check<ControlSigns::UDDU, ReachedLimits::NONE>(jMax, vMax, vMin, aMax, aMin)) {
             add_profile(profile);
             return;
