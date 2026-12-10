@@ -96,6 +96,10 @@ private:
         const double af_scale = inp.target_acceleration[*scale_dof] / scale;
 
         const double scale_limiting = scale_vector->operator[](limiting_dof);
+        // An unset velocity-axis position cannot provide a phase scaling factor.
+        if (std::isnan(scale_limiting)) {
+            return false;
+        }
         double control_limiting = (limiting_direction == Profile::Direction::UP) ? inp.max_jerk[limiting_dof] : -inp.max_jerk[limiting_dof];
         if (std::isinf(inp.max_jerk[limiting_dof])) {
             control_limiting = (limiting_direction == Profile::Direction::UP) ? inp.max_acceleration[limiting_dof] : inp_min_acceleration[limiting_dof];
@@ -107,8 +111,12 @@ private:
             }
 
             const double current_scale = scale_vector->operator[](dof);
+            // Missing displacement on a velocity axis must not bypass position collinearity checks.
+            // Fall back to time synchronization when a required phase scaling factor is unknown.
             if (
-                (inp_per_dof_control_interface[dof] == ControlInterface::Position && std::abs(pd[dof] - pd_scale * current_scale) > eps)
+                std::isnan(current_scale)
+                || (inp_per_dof_control_interface[dof] == ControlInterface::Position
+                    && (std::isnan(pd_scale) || std::abs(pd[dof] - pd_scale * current_scale) > eps))
                 || std::abs(inp.current_velocity[dof] - v0_scale * current_scale) > eps
                 || std::abs(inp.current_acceleration[dof] - a0_scale * current_scale) > eps
                 || std::abs(inp.target_velocity[dof] - vf_scale * current_scale) > eps

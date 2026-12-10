@@ -386,6 +386,208 @@ TEST_CASE("input-validation") {
     CHECK_FALSE( ruckig.validate_input<false>(input) );
 }
 
+TEST_CASE("input-required-fields-position-control") {
+    Ruckig<1> ruckig {0.01};
+    InputParameter<1> input;
+    OutputParameter<1> output;
+    Trajectory<1> trajectory;
+
+    CHECK(std::isnan(input.current_position[0]));
+    CHECK(std::isnan(input.target_position[0]));
+    CHECK(std::isnan(input.max_velocity[0]));
+    CHECK(input.current_velocity[0] == 0.0);
+    CHECK(input.current_acceleration[0] == 0.0);
+    CHECK(input.target_velocity[0] == 0.0);
+    CHECK(input.target_acceleration[0] == 0.0);
+    CHECK(std::isinf(input.max_acceleration[0]));
+    CHECK(std::isinf(input.max_jerk[0]));
+    CHECK(ruckig.calculate(input, trajectory) == Result::ErrorInvalidInput);
+    CHECK(ruckig.update(input, output) == Result::ErrorInvalidInput);
+    CHECK_FALSE(output.new_calculation);
+
+    input.current_position = {0.0};
+    input.target_position = {1.0};
+    input.max_velocity = {1.0};
+    input.max_acceleration = {1.0};
+    input.max_jerk = {1.0};
+    REQUIRE(ruckig.validate_input<false>(input));
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (auto field: {&input.current_position, &input.target_position, &input.max_velocity}) {
+        const double previous = (*field)[0];
+        (*field)[0] = nan;
+        CHECK_FALSE(ruckig.validate_input<false>(input, false, false));
+        CHECK_THROWS_AS(input.validate(), RuckigError);
+        CHECK(ruckig.calculate(input, trajectory) == Result::ErrorInvalidInput);
+        (*field)[0] = previous;
+    }
+
+    REQUIRE(ruckig.update(input, output) == Result::Working);
+    CHECK(output.new_calculation);
+    output.pass_to_input(input);
+    const double previous_time = output.time;
+    input.target_position[0] = nan;
+    CHECK(ruckig.update(input, output) == Result::ErrorInvalidInput);
+    CHECK_FALSE(output.new_calculation);
+    CHECK(output.time == previous_time);
+    input.target_position[0] = 1.0;
+    REQUIRE(ruckig.update(input, output) == Result::Working);
+    CHECK_FALSE(output.new_calculation);
+    CHECK(output.time == doctest::Approx(previous_time + 0.01));
+}
+
+TEST_CASE("input-required-fields-vector-comparison") {
+    SUBCASE("fixed DOFs") {
+        InputParameter<2> a, b;
+        CHECK_FALSE(a != b);
+        b.target_position[1] = 0.0;
+        CHECK(a != b);
+        CHECK(b != a);
+        a.target_position[1] = 0.0;
+        CHECK_FALSE(a != b);
+        b.current_position[0] = 1.0;
+        CHECK(a != b);
+        a.current_position[0] = 1.0;
+        CHECK_FALSE(a != b);
+        b.max_velocity[0] = 2.0;
+        CHECK(a != b);
+        a.max_velocity[0] = 2.0;
+        CHECK_FALSE(a != b);
+        b.max_velocity[0] = 3.0;
+        CHECK(a != b);
+    }
+
+    SUBCASE("dynamic DOFs") {
+        InputParameter<DynamicDOFs> a {2}, b {2}, shorter {1};
+        for (size_t dof = 0; dof < 2; ++dof) {
+            CHECK(std::isnan(a.current_position[dof]));
+            CHECK(std::isnan(a.target_position[dof]));
+            CHECK(std::isnan(a.max_velocity[dof]));
+        }
+        CHECK_FALSE(a.validate<false>());
+        CHECK_FALSE(a != b);
+        CHECK(a != shorter);
+        CHECK(shorter != a);
+
+        for (auto field: {&b.current_position, &b.target_position, &b.max_velocity}) {
+            field->resize(1);
+            CHECK(a != b);
+            CHECK(b != a);
+            field->resize(2, std::numeric_limits<double>::quiet_NaN());
+            CHECK_FALSE(a != b);
+        }
+    }
+
+    SUBCASE("custom vector") {
+        InputParameter<DynamicDOFs, MinimalRuntimeVector> a {2}, b {2};
+        CHECK(std::isnan(a.current_position[0]));
+        CHECK(std::isnan(a.target_position[1]));
+        CHECK(std::isnan(a.max_velocity[1]));
+        CHECK_FALSE(a != b);
+        CHECK_FALSE(a.validate<false>());
+        b.target_position.resize(1);
+        CHECK(a != b);
+        CHECK(b != a);
+    }
+}
+
+TEST_CASE("input-required-fields-velocity-update") {
+    for (bool known_position: {false, true}) {
+        CAPTURE(known_position);
+        Ruckig<1> ruckig {0.01};
+        InputParameter<1> input;
+        OutputParameter<1> output;
+        input.control_interface = ControlInterface::Velocity;
+        input.target_velocity = {1.0};
+        input.max_acceleration = {1.0};
+        input.max_jerk = {1.0};
+        if (known_position) {
+            input.current_position = {2.0};
+        }
+        REQUIRE(ruckig.validate_input<false>(input));
+        for (size_t cycle = 0; cycle < 5; ++cycle) {
+            CAPTURE(cycle);
+            REQUIRE(ruckig.update(input, output) == Result::Working);
+            CHECK(output.new_calculation == (cycle == 0));
+            CHECK(output.time == doctest::Approx((cycle + 1) * 0.01));
+            CHECK(std::isfinite(output.new_velocity[0]));
+            CHECK(std::isfinite(output.new_acceleration[0]));
+            if (known_position) {
+                CHECK(output.new_position[0] > 2.0);
+            } else {
+                CHECK(std::isnan(output.new_position[0]));
+            }
+            output.pass_to_input(input);
+        }
+
+        input.target_velocity[0] = 0.5;
+        REQUIRE(ruckig.update(input, output) == Result::Working);
+        CHECK(output.new_calculation);
+        output.pass_to_input(input);
+        input.control_interface = ControlInterface::Position;
+        CHECK(ruckig.update(input, output) == Result::ErrorInvalidInput);
+        CHECK_FALSE(output.new_calculation);
+    }
+}
+
+TEST_CASE("input-required-fields-velocity-phase") {
+    Ruckig<2> ruckig {0.01};
+    InputParameter<2> input;
+    Trajectory<2> trajectory;
+    input.control_interface = ControlInterface::Velocity;
+    input.synchronization = Synchronization::Phase;
+    input.target_velocity = {1.0, 0.5};
+    input.max_acceleration = {1.0, 1.0};
+    input.max_jerk = {1.0, 1.0};
+    REQUIRE(ruckig.calculate(input, trajectory) == Result::Working);
+    CHECK(array_eq(trajectory.get_profiles()[0][0].t, trajectory.get_profiles()[0][1].t));
+    std::array<double, 2> p, v, a;
+    trajectory.at_time(trajectory.get_duration(), p, v, a);
+    CHECK(std::isnan(p[0]));
+    CHECK(std::isnan(p[1]));
+    CHECK(array_eq(v, input.target_velocity));
+    CHECK(array_eq(a, input.target_acceleration));
+}
+
+TEST_CASE("input-required-fields-mixed-phase-fallback") {
+    // Exercise both phase reference orders, including a limiting velocity axis with unset displacement.
+    for (size_t position_dof: {0u, 1u}) {
+        for (double displacement: {1.0, 0.01}) {
+            CAPTURE(position_dof);
+            CAPTURE(displacement);
+            const size_t velocity_dof = 1 - position_dof;
+            Ruckig<2> ruckig {0.01};
+            Ruckig<2> time_ruckig {0.01};
+            InputParameter<2> input;
+            Trajectory<2> trajectory, time_trajectory;
+            input.synchronization = Synchronization::Phase;
+            input.per_dof_control_interface = std::array<ControlInterface, 2>{
+                ControlInterface::Velocity, ControlInterface::Velocity};
+            (*input.per_dof_control_interface)[position_dof] = ControlInterface::Position;
+            input.current_position[position_dof] = 0.0;
+            input.target_position[position_dof] = displacement;
+            input.max_velocity[position_dof] = 1.0;
+            input.target_velocity[velocity_dof] = displacement == 1.0 ? 0.5 : 2.0;
+            input.max_acceleration = {1.0, 1.0};
+            input.max_jerk = {1.0, 1.0};
+
+            REQUIRE(ruckig.calculate(input, trajectory) == Result::Working);
+            input.synchronization = Synchronization::Time;
+            REQUIRE(time_ruckig.calculate(input, time_trajectory) == Result::Working);
+            CHECK(trajectory.get_duration() == doctest::Approx(time_trajectory.get_duration()));
+            for (size_t dof = 0; dof < 2; ++dof) {
+                CHECK(array_eq(trajectory.get_profiles()[0][dof].t, time_trajectory.get_profiles()[0][dof].t));
+            }
+            std::array<double, 2> p, v, a;
+            trajectory.at_time(trajectory.get_duration(), p, v, a);
+            CHECK(p[position_dof] == doctest::Approx(displacement));
+            CHECK(std::isnan(p[velocity_dof]));
+            CHECK(array_eq(v, input.target_velocity));
+            CHECK(array_eq(a, input.target_acceleration));
+        }
+    }
+}
+
 TEST_CASE("input-validation-velocity-feasibility-issue-228") {
     Ruckig<1> ruckig {0.01}; // Result-based validation and calculation.
     RuckigThrow<1> ruckig_throw {0.01}; // Exception-based validation.

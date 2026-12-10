@@ -18,7 +18,7 @@ namespace ruckig {
 
 enum class ControlInterface {
     Position, ///< Position-control: Full control over the entire kinematic state (Default)
-    Velocity, ///< Velocity-control: Ignores the current position, target position, and velocity limits
+    Velocity, ///< Velocity-control: Ignores target position and velocity limits; current position is optional
 };
 
 enum class Synchronization {
@@ -142,8 +142,33 @@ class InputParameter {
         return count != 0 ? expansion[count - 1] > 0.0 : omitted_positive;
     }
 
+    /**
+     * @brief Compare input vectors, treating two unset (NaN) elements as equal.
+     * @tparam V Input vector type.
+     * @param a First input vector.
+     * @param b Second input vector.
+     * @return True if lengths and corresponding values match, including paired NaNs.
+     */
+    template<class V>
+    static bool vec_eq(const V& a, const V& b) {
+        if (a.size() != b.size()) {
+            return false;
+        }
+
+        for (size_t i = 0; i < a.size(); ++i) { // Compare corresponding elements.
+            if (a[i] != b[i] && !(std::isnan(a[i]) && std::isnan(b[i]))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void initialize() {
         for (size_t dof = 0; dof < degrees_of_freedom; ++dof) {
+            // Missing position-control inputs must fail validation rather than retain old memory or default to zero.
+            current_position[dof] = std::numeric_limits<double>::quiet_NaN();
+            target_position[dof] = std::numeric_limits<double>::quiet_NaN();
+            max_velocity[dof] = std::numeric_limits<double>::quiet_NaN();
             current_velocity[dof] = 0.0;
             current_acceleration[dof] = 0.0;
             target_velocity[dof] = 0.0;
@@ -184,13 +209,13 @@ public:
     Synchronization synchronization {Synchronization::Time};
     DurationDiscretization duration_discretization {DurationDiscretization::Continuous};
 
-    //! Current state
+    //! Current state. Current position is required for position control. If omitted for velocity control, position output is NaN.
     Vector<double> current_position, current_velocity, current_acceleration;
 
-    //! Target state
+    //! Target state. Target position is required only for position control.
     Vector<double> target_position, target_velocity, target_acceleration;
 
-    //! Kinematic constraints
+    //! Kinematic constraints. Maximum velocity is required only for position control.
     Vector<double> max_velocity, max_acceleration, max_jerk;
 
     //! Positional constraints (only in Ruckig Pro)
@@ -465,15 +490,16 @@ public:
         return true;
     }
 
+    //! Detect input changes, treating paired NaNs in the three unset position-control fields as unchanged.
     bool operator!=(const InputParameter<DOFs, CustomVector>& rhs) const {
         return !(
-            current_position == rhs.current_position
+            vec_eq(current_position, rhs.current_position)
             && current_velocity == rhs.current_velocity
             && current_acceleration == rhs.current_acceleration
-            && target_position == rhs.target_position
+            && vec_eq(target_position, rhs.target_position)
             && target_velocity == rhs.target_velocity
             && target_acceleration == rhs.target_acceleration
-            && max_velocity == rhs.max_velocity
+            && vec_eq(max_velocity, rhs.max_velocity)
             && max_acceleration == rhs.max_acceleration
             && max_jerk == rhs.max_jerk
             && intermediate_positions == rhs.intermediate_positions
